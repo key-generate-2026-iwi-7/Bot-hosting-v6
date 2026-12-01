@@ -154,13 +154,9 @@ async def _is_member(ch, user_id):
 async def missing_channels(user_id, fresh=False):
     if not store.get_flag("fs_enabled"):
         return []
-    out = []
-    for ch in store.list_channels():
-        if fresh:
-            _member_cache.pop((ch["chat"], user_id), None)
-        if not await _is_member(ch, user_id):
-            out.append(ch)
-    return out
+    chans = store.list_channels()
+    results = await asyncio.gather(*[_is_member(ch, user_id) for ch in chans])   # all channels at once
+    return [ch for ch, ok in zip(chans, results) if not ok]
 
 
 def join_kb(channels):
@@ -210,7 +206,8 @@ class GateMiddleware(BaseMiddleware):
                 status, blocked = "🚫 banned user", BANNED_TEXT
             elif store.is_locked():
                 status, blocked = "🔒 bot is locked", LOCKED_TEXT
-            elif not (isinstance(event, types.CallbackQuery) and event.data == "check_join"):
+            elif not (isinstance(event, types.CallbackQuery) and (event.data or "").startswith(
+                    ("check_join", "stop_file:", "stop_script:", "cancel_load:"))):
                 missing = await missing_channels(user.id)
                 if missing:
                     status = "⏳ must join channel first"
