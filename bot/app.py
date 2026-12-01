@@ -158,6 +158,27 @@ class LiveStatus:
             except Exception:
                 pass
         return False
+_bg_tasks = set()
+
+class _AutoRunCtx:
+    """Lets the normal Run handler be used right after an upload (no button press needed)."""
+    def __init__(self, message, file_name):
+        self.from_user = message.from_user
+        self.message = message
+        self.data = f"run_script:{file_name}"
+    async def answer(self, text="", show_alert=False, **kw):
+        if text and show_alert:                          # popups become normal chat messages
+            try:
+                await self.message.answer(text)
+            except Exception:
+                pass
+
+async def _auto_run_after_upload(message, file_name):
+    try:
+        await callback_run_script(_AutoRunCtx(message, file_name))
+    except Exception as e:
+        logger.error(f"Auto-run after upload failed: {e}")
+
 def premium_bar(pct):
     filled = max(0, min(10, pct // 10))
     return "▰" * filled + "▱" * (10 - filled)
@@ -1050,7 +1071,7 @@ async def handle_document(message: types.Message):
             ])
         else:
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="▶️ Run Now", callback_data=f"run_script:{file_name}"),
+                [InlineKeyboardButton(text="🛑 Stop", callback_data=f"stop_file:{file_name}"),
                  InlineKeyboardButton(text="⭐ Add Favorite", callback_data=f"toggle_fav:{file_name}")],
                 [InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{file_name}"),
                  InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
@@ -1069,11 +1090,15 @@ async def handle_document(message: types.Message):
 💾 <b>Size:</b> {document.file_size / 1024:.2f} KB
 📊 <b>Usage:</b> {current_files + 1}/{limit} files
 
-🎉 File uploaded successfully!
+🎉 File uploaded successfully!{'' if file_ext == '.zip' else chr(10) + '🚀 Starting automatically...'}
 """,
             reply_markup=keyboard,
             parse_mode="HTML"
         )
+        if file_ext in ('.py', '.js'):
+            t = asyncio.create_task(_auto_run_after_upload(message, file_name))
+            _bg_tasks.add(t)
+            t.add_done_callback(_bg_tasks.discard)
     except Exception as e:
         logger.error(f"Error uploading file: {e}")
         await message.answer(f"❌ Upload failed: {str(e)}")
@@ -1165,7 +1190,8 @@ def _kill_tree(pid, grace=0):
     """INSTANT hard stop: SIGKILL the process, all its children and its whole process group.
     No waiting period - the script does not get a chance to keep running."""
     try:
-        procs = psutil.Process(pid).children(recursive=True) + [psutil.Process(pid)]
+        me = psutil.Process(pid)
+        procs = me.children(recursive=True) + [me]
     except Exception:
         procs = []
     try:                                   # whole group at once (hosted scripts run in their own session)
@@ -1179,20 +1205,22 @@ def _kill_tree(pid, grace=0):
             p.kill()
         except Exception:
             pass
-    if procs:
-        psutil.wait_procs(procs, timeout=0.5)     # SIGKILL cannot be ignored; this only reaps
 
-def _kill_by_path(file_path):
-    """Kill any leftover process still running this exact hosted file (orphans, restarted children...)."""
+def _kill_by_path(file_path, tag=None):
+    """Kill EVERY leftover process of this hosted file: same file path on the command line,
+    or carrying this script's MKHOST_TAG (inherited by everything the script starts, even
+    daemonised children). Also catches duplicates started by double-clicks."""
     target = str(file_path)
     me = os.getpid()
     for p in psutil.process_iter(['pid', 'cmdline']):
         try:
             if p.info['pid'] == me:
                 continue
-            cmd = p.info.get('cmdline') or []
-            if target in cmd:
-                _kill_tree(p.info['pid'], grace=1.0)
+            hit = target in (p.info.get('cmdline') or [])
+            if not hit and tag:
+                hit = p.environ().get("MKHOST_TAG") == tag
+            if hit:
+                _kill_tree(p.info['pid'])
         except Exception:
             pass
 
@@ -1204,9 +1232,11 @@ def _kill_everything_under(folder):
         try:
             if p.info['pid'] == me:
                 continue
-            cmd = p.info.get('cmdline') or []
-            if any(root in a for a in cmd):
-                _kill_tree(p.info['pid'], grace=1.0)
+            hit = any(root in a for a in (p.info.get('cmdline') or []))
+            if not hit:
+                hit = "MKHOST_TAG" in p.environ()
+            if hit:
+                _kill_tree(p.info['pid'])
         except Exception:
             pass
 
@@ -1221,15 +1251,15 @@ def _stop_script_hard(script_key):
             lf.close()
     except Exception:
         pass
+    _kill_tree(info['process'].pid)                      # instant
     if sandbox.MODE == "docker":
         try:
             sandbox.stop(info['script_owner_id'], info['file_name'])
         except Exception:
             pass
-    _kill_tree(info['process'].pid)
-    _kill_by_path(Path(info['user_folder']) / info['file_name'])
+    _kill_by_path(Path(info['user_folder']) / info['file_name'], tag=script_key)
     try:
-        info['process'].wait(timeout=2)
+        info['process'].wait(timeout=1)                  # reap, SIGKILL cannot be ignored
     except Exception:
         pass
     return True
@@ -1321,7 +1351,9 @@ async def callback_run_script(callback: types.CallbackQuery):
                 cmd = [sys.executable, "-u", str(file_path)]
             else:
                 cmd = ['node', str(file_path)]
-            popen_kw = dict(cwd=str(user_folder), env=_clean_child_env())
+            _env = _clean_child_env()
+            _env["MKHOST_TAG"] = script_key          # lets Stop find every process this script started
+            popen_kw = dict(cwd=str(user_folder), env=_env)
 
         try:
             process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True, **popen_kw)
@@ -1444,14 +1476,22 @@ async def callback_stop_file(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     file_name = callback.data.split(":", 1)[1]
     key = f"{user_id}_{file_name}"
-    _reap_dead_scripts()
-    stopped = False
-    if key in bot_scripts:
-        stopped = await asyncio.to_thread(_stop_script_hard, key)
-    # also clear anything of this file still alive (orphans), even if the bot lost track of it
+    job = _loading_jobs.get(key)
+    if job:                                              # still installing packages -> cancel that too
+        job["cancel"].set()
+        if job.get("proc") is not None:
+            _kill_tree(job["proc"].pid)
+    info = bot_scripts.get(key)
+    if info:                                             # 1) SIGKILL right now, no thread hop, no waiting
+        _kill_tree(info['process'].pid)
+    try:                                                 # 2) answer immediately so the button stops spinning
+        await callback.answer("🛑 Stopped!" if (info or job) else "Already stopped.")
+    except Exception:
+        pass
+    # 3) cleanup in the background: log file, bookkeeping, leftover/duplicate processes
+    await asyncio.to_thread(_stop_script_hard, key)
     if sandbox.valid_filename(file_name):
-        await asyncio.to_thread(_kill_by_path, UPLOAD_BOTS_DIR / str(user_id) / file_name)
-    await callback.answer("✅ Script stopped!" if stopped else "Already stopped.", show_alert=True)
+        await asyncio.to_thread(_kill_by_path, UPLOAD_BOTS_DIR / str(user_id) / file_name, key)
     try:
         await callback_check_files(callback)
     except Exception:
@@ -1662,7 +1702,7 @@ async def callback_delete_file(callback: types.CallbackQuery):
     try:
         # stop it first (really kill it), then remove the file and its log
         await asyncio.to_thread(_stop_script_hard, f"{user_id}_{file_name}")
-        await asyncio.to_thread(_kill_by_path, file_path)
+        await asyncio.to_thread(_kill_by_path, file_path, f"{user_id}_{file_name}")
         if file_path.exists():
             file_path.unlink()
         for extra in (user_folder / f"{file_path.stem}.log",):
@@ -2591,43 +2631,4 @@ async def cmd_plan(message: types.Message):
 
 admin_ext.setup(
     dp=dp, bot=bot, logger=logger, DATABASE_PATH=DATABASE_PATH, OWNER_ID=OWNER_ID, ADMIN_ID=ADMIN_ID,
-    UPDATE_CHANNEL=UPDATE_CHANNEL, YOUR_USERNAME=YOUR_USERNAME, admin_ids=admin_ids, banned_users=banned_users, active_users=active_users,
-    user_subscriptions=user_subscriptions, user_files=user_files, is_premium=is_premium,
-    quota_value=quota_value, save_quota=save_quota, welcome=welcome, reply_kb=get_reply_keyboard,
-)
-links.setup(dp)
-docs_support.setup(dp)
-
-
-async def web_server():
-    app = web.Application()
-    
-    async def handle(request):
-        return web.Response(text="🚀 Advanced File Host Bot - Powered by Aiogram & Aiohttp!")
-    
-    app.router.add_get('/', handle)
-    
-    runner = web.AppRunner(app)
-    await runner.setup()
-    PORT = int(os.getenv('SERVER_PORT') or os.getenv('PORT') or 5000)
-    site = web.TCPSite(runner, '0.0.0.0', PORT)
-    await site.start()
-    logger.info(f"🌐 Web server started on port {PORT}")
-
-async def main():
-    logger.info("🚀 Starting Advanced File Host Bot...")
-    sandbox.harden_host(BASE_DIR)
-    await asyncio.to_thread(_kill_everything_under, UPLOAD_BOTS_DIR)
-    if sandbox.MODE == "docker":
-        if await asyncio.to_thread(sandbox.available):
-            await asyncio.to_thread(sandbox.cleanup_all)
-            asyncio.create_task(asyncio.to_thread(sandbox.ensure_images))
-        else:
-            logger.error("SANDBOX_MODE=docker but Docker is unavailable: scripts will be refused.")
-    
-    asyncio.create_task(web_server())
-    
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    UPDATE_CHANNEL=UPDATE_CHANNEL, YOUR_USER
