@@ -2631,4 +2631,43 @@ async def cmd_plan(message: types.Message):
 
 admin_ext.setup(
     dp=dp, bot=bot, logger=logger, DATABASE_PATH=DATABASE_PATH, OWNER_ID=OWNER_ID, ADMIN_ID=ADMIN_ID,
-    UPDATE_CHANNEL=UPDATE_CHANNEL, YOUR_USER
+    UPDATE_CHANNEL=UPDATE_CHANNEL, YOUR_USERNAME=YOUR_USERNAME, admin_ids=admin_ids, banned_users=banned_users, active_users=active_users,
+    user_subscriptions=user_subscriptions, user_files=user_files, is_premium=is_premium,
+    quota_value=quota_value, save_quota=save_quota, welcome=welcome, reply_kb=get_reply_keyboard,
+)
+links.setup(dp)
+docs_support.setup(dp)
+
+
+async def web_server():
+    app = web.Application()
+    
+    async def handle(request):
+        return web.Response(text="🚀 Advanced File Host Bot - Powered by Aiogram & Aiohttp!")
+    
+    app.router.add_get('/', handle)
+    
+    runner = web.AppRunner(app)
+    await runner.setup()
+    PORT = int(os.getenv('SERVER_PORT') or os.getenv('PORT') or 5000)
+    site = web.TCPSite(runner, '0.0.0.0', PORT)
+    await site.start()
+    logger.info(f"🌐 Web server started on port {PORT}")
+
+async def main():
+    logger.info("🚀 Starting Advanced File Host Bot...")
+    sandbox.harden_host(BASE_DIR)
+    await asyncio.to_thread(_kill_everything_under, UPLOAD_BOTS_DIR)
+    if sandbox.MODE == "docker":
+        if await asyncio.to_thread(sandbox.available):
+            await asyncio.to_thread(sandbox.cleanup_all)
+            asyncio.create_task(asyncio.to_thread(sandbox.ensure_images))
+        else:
+            logger.error("SANDBOX_MODE=docker but Docker is unavailable: scripts will be refused.")
+    
+    asyncio.create_task(web_server())
+    
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
