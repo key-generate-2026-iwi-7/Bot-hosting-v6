@@ -1,4 +1,5 @@
 import asyncio
+import signal
 import math
 import threading
 import time
@@ -91,10 +92,11 @@ class LiveStatus:
     STEPS = ["Connecting to server", "Preparing environment", "Installing packages",
              "Still working, please wait", "Almost there"]
 
-    def __init__(self, target, title, details="", new=True, delete_on_exit=True, interval=2.0, cancel_data=None):
+    def __init__(self, target, title, details="", new=True, delete_on_exit=True, interval=2.0, cancel_data=None, steps=None):
         self.target, self.title, self.details = target, title, details
         self.new, self.delete_on_exit, self.interval = new, delete_on_exit, interval
         self.cancel_data = cancel_data
+        self.steps = steps or self.STEPS
         self.msg = None
         self._task = None
         self._start = 0.0
@@ -110,7 +112,7 @@ class LiveStatus:
         pct = int(96 * (1 - math.exp(-elapsed / 20.0)))        # eases towards 96%, never claims "done" early
         filled = pct // 10
         bar = "▰" * filled + "▱" * (10 - filled)
-        step = self.STEPS[min(elapsed // 6, len(self.STEPS) - 1)]
+        step = self.steps[min(elapsed // 6, len(self.steps) - 1)]
         text = f"{frame} <b>{self.title.upper()}</b>\n<i>Please wait a moment…</i>\n\n"
         if self.details:
             text += f"{self.details}\n\n"
@@ -156,6 +158,19 @@ class LiveStatus:
             except Exception:
                 pass
         return False
+def premium_bar(pct):
+    filled = max(0, min(10, pct // 10))
+    return "▰" * filled + "▱" * (10 - filled)
+
+def premium_card(icon, title, file_name, size_kb, pct, step, note=""):
+    """Same premium look as LiveStatus, used for the fixed upload stages."""
+    text = f"{icon} <b>{title.upper()}</b>\n<i>Please wait a moment…</i>\n\n"
+    text += f"📄 <code>{file_name}</code>\n💾 {size_kb:.2f} KB\n"
+    if note:
+        text += f"{note}\n"
+    text += f"\n<blockquote>{premium_bar(pct)}  <b>{pct}%</b>\n{step}</blockquote>"
+    return text
+
 bot_stats = {'total_uploads': 0, 'total_downloads': 0, 'total_runs': 0}
 
 def migrate_db():
@@ -398,7 +413,7 @@ def build_welcome_text(user_id: int, full_name: str) -> str:
 {links.welcome_lines()}
 
 ⚡ <b>Developed by</b> ANIMESH FRIEND
-🔒 <b>Version:</b> 2.0"""
+🔒 <b>Version:</b> 3.0"""
 
 def welcome(tg_user):
     """(text, inline keyboard) of the welcome message - also used by the Force-Join 'verify' button."""
@@ -485,6 +500,7 @@ async def callback_upload_file(callback: types.CallbackQuery):
 async def callback_check_files(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     files = user_files.get(user_id, [])
+    _reap_dead_scripts()
     
     if not files:
         text = """
@@ -510,15 +526,22 @@ Upload your first file to get started! 🚀
         buttons = []
         for i, (file_name, file_type) in enumerate(files, 1):
             icon = "🐍" if file_type == "py" else "🟨" if file_type == "js" else "📦"
-            text += f"{i}. {icon} <code>{file_name}</code>\n"
+            is_running = f"{user_id}_{file_name}" in bot_scripts
+            text += f"{i}. {icon} <code>{file_name}</code>{'  🟢 <b>Running</b>' if is_running else ''}\n"
             
             is_favorite = file_name in user_favorites.get(user_id, [])
             star = "⭐" if is_favorite else "☆"
             
-            buttons.append([
-                InlineKeyboardButton(text=f"▶️ Run {file_name[:15]}", callback_data=f"run_script:{file_name}"),
-                InlineKeyboardButton(text=f"{star}", callback_data=f"toggle_fav:{file_name}")
-            ])
+            if is_running:
+                buttons.append([
+                    InlineKeyboardButton(text=f"🛑 Stop {file_name[:15]}", callback_data=f"stop_file:{file_name}"),
+                    InlineKeyboardButton(text=f"{star}", callback_data=f"toggle_fav:{file_name}")
+                ])
+            else:
+                buttons.append([
+                    InlineKeyboardButton(text=f"▶️ Run {file_name[:15]}", callback_data=f"run_script:{file_name}"),
+                    InlineKeyboardButton(text=f"{star}", callback_data=f"toggle_fav:{file_name}")
+                ])
             buttons.append([
                 InlineKeyboardButton(text=f"ℹ️ Info {file_name[:15]}", callback_data=f"file_info:{file_name}"),
                 InlineKeyboardButton(text=f"🗑️ Delete", callback_data=f"delete_file:{file_name}")
@@ -962,27 +985,22 @@ async def handle_document(message: types.Message):
     try:
         file_size_kb = document.file_size / 1024
         
+        same_name_note = f"ℹ️ Same name already exists, saved as <code>{file_name}</code>" if file_name != original_name else ""
         status_msg = await message.answer(
-            f"📤 <b>Preparing upload...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            + (f"ℹ️ Same name already exists, saved as <code>{file_name}</code>\n" if file_name != original_name else "")
-            + f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓░░░░░░░░░ 0%",
+            premium_card("📤", "Preparing upload", file_name, file_size_kb, 0, "Getting ready", same_name_note),
             parse_mode="HTML"
         )
         
         await asyncio.sleep(0.3)
         await status_msg.edit_text(
-            f"📥 <b>Downloading...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓▓▓░░░░░░░ 30%",
+            premium_card("📥", "Downloading your file", file_name, file_size_kb, 30, "Downloading from Telegram", same_name_note),
             parse_mode="HTML"
         )
         
         async with LiveStatus(status_msg, "Downloading your file", 
-                              f"📄 File: <code>{file_name}</code>\n💾 Size: {file_size_kb:.2f} KB",
-                              new=False, delete_on_exit=False):
+                              f"📄 <code>{file_name}</code>\n💾 {file_size_kb:.2f} KB",
+                              new=False, delete_on_exit=False,
+                              steps=["Downloading from Telegram", "Still downloading", "Almost there"]):
             await bot.download(document, destination=file_path)
 
         # Optional remote durable copy in Backblaze B2.
@@ -994,10 +1012,7 @@ async def handle_document(message: types.Message):
                 await message.answer("⚠️ File was saved locally, but Backblaze B2 backup failed. Check B2 settings.")
         
         await status_msg.edit_text(
-            f"💾 <b>Saving to database...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓▓▓▓▓▓▓░░░ 70%",
+            premium_card("💾", "Saving your file", file_name, file_size_kb, 70, "Saving to database"),
             parse_mode="HTML"
         )
         
@@ -1018,10 +1033,7 @@ async def handle_document(message: types.Message):
         bot_stats['total_uploads'] = bot_stats.get('total_uploads', 0) + 1
         
         await status_msg.edit_text(
-            f"✅ <b>Finalizing...</b>\n\n"
-            f"📄 File: <code>{file_name}</code>\n"
-            f"💾 Size: {file_size_kb:.2f} KB\n\n"
-            f"▓▓▓▓▓▓▓▓▓▓ 100%",
+            premium_card("✅", "Finalizing", file_name, file_size_kb, 100, "Done"),
             parse_mode="HTML"
         )
         
@@ -1149,28 +1161,26 @@ def _clean_child_env():
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
-def _kill_tree(pid, grace=2.0):
-    """Hard-stop a process and everything it started: SIGTERM, short wait, then SIGKILL."""
-    procs = []
+def _kill_tree(pid, grace=0):
+    """INSTANT hard stop: SIGKILL the process, all its children and its whole process group.
+    No waiting period - the script does not get a chance to keep running."""
     try:
-        parent = psutil.Process(pid)
-        procs = parent.children(recursive=True) + [parent]
-    except psutil.NoSuchProcess:
-        return
+        procs = psutil.Process(pid).children(recursive=True) + [psutil.Process(pid)]
     except Exception:
-        return
-    for p in procs:
-        try:
-            p.terminate()
-        except Exception:
-            pass
-    _gone, alive = psutil.wait_procs(procs, timeout=grace)
-    for p in alive:
+        procs = []
+    try:                                   # whole group at once (hosted scripts run in their own session)
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(0):
+            os.killpg(pgid, signal.SIGKILL)
+    except Exception:
+        pass
+    for p in procs:                        # children that left the group (daemonised) are caught here
         try:
             p.kill()
         except Exception:
             pass
-    psutil.wait_procs(alive, timeout=3)
+    if procs:
+        psutil.wait_procs(procs, timeout=0.5)     # SIGKILL cannot be ignored; this only reaps
 
 def _kill_by_path(file_path):
     """Kill any leftover process still running this exact hosted file (orphans, restarted children...)."""
@@ -1338,17 +1348,19 @@ async def callback_run_script(callback: types.CallbackQuery):
         bot_stats['total_runs'] = bot_stats.get('total_runs', 0) + 1
 
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🛑 Stop Script", callback_data=f"stop_script:{script_key}")],
+            [InlineKeyboardButton(text="🛑 Stop Script", callback_data=f"stop_file:{file_name}")],
             [InlineKeyboardButton(text="📋 View Output", callback_data=f"view_log:{file_name}")],
             [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
              InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
         ])
 
-        await callback.message.answer(
-            f"✅ <b>Script started!</b> (PID: {process.pid})\n📄 <code>{file_name}</code>\n\n"
-            f"Check <b>View Output</b> after a few seconds to see if it is running or crashed.",
-            reply_markup=keyboard, parse_mode="HTML"
-        )
+        started_text = (f"✅ <b>Script started!</b> (PID: {process.pid})\n📄 <code>{file_name}</code>\n\n"
+                        f"Check <b>View Output</b> after a few seconds to see if it is running or crashed.")
+        try:
+            await callback.message.answer(started_text, reply_markup=keyboard, parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"Started-message keyboard failed: {e}")
+            await callback.message.answer(started_text + "\n\nOpen 📁 My Files to Stop it.", parse_mode="HTML")
 
         # crash check after 5 seconds -> tell the user immediately
         await asyncio.sleep(5)
@@ -1426,6 +1438,24 @@ async def callback_cancel_load(callback: types.CallbackQuery):
     if proc is not None:
         await asyncio.to_thread(_kill_tree, proc.pid, 1.0)
     await callback.answer("🛑 Cancelled")
+
+@dp.callback_query(F.data.startswith("stop_file:"))
+async def callback_stop_file(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    file_name = callback.data.split(":", 1)[1]
+    key = f"{user_id}_{file_name}"
+    _reap_dead_scripts()
+    stopped = False
+    if key in bot_scripts:
+        stopped = await asyncio.to_thread(_stop_script_hard, key)
+    # also clear anything of this file still alive (orphans), even if the bot lost track of it
+    if sandbox.valid_filename(file_name):
+        await asyncio.to_thread(_kill_by_path, UPLOAD_BOTS_DIR / str(user_id) / file_name)
+    await callback.answer("✅ Script stopped!" if stopped else "Already stopped.", show_alert=True)
+    try:
+        await callback_check_files(callback)
+    except Exception:
+        pass
 
 @dp.callback_query(F.data.startswith("stop_script:"))
 async def callback_stop_script(callback: types.CallbackQuery):
